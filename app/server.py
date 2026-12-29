@@ -7,12 +7,13 @@ photos and videos directly to your home server without a Frame.io account.
 
 import os
 import json
+import time
 import uuid
 import shutil
 import random
 import logging
 import asyncio
-import html as html_mod
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from contextlib import asynccontextmanager
@@ -52,9 +53,16 @@ logger = logging.getLogger("framedrop")
 device_codes: dict = {}
 tokens: dict = {}
 assets: dict = {}
-upload_log: list = []          # recent uploads shown on dashboard
+upload_log: list = []          # every upload on disk, newest first
+rx_log: deque = deque()        # (monotonic time, bytes) for the live speed
+batch: dict = {}               # current or most recent run of uploads
+camera: dict = {"sockets": 0, "address": None, "firmware": None, "last_seen": None}
 server_start: datetime = None  # set in lifespan
 _assembly_lock = asyncio.Lock()
+
+SPEED_WINDOW = 10      # seconds averaged for the live speed
+BATCH_GAP = 600        # idle seconds after which a new batch starts
+STALL_AFTER = 120      # idle seconds after which an unfinished file is stalled
 
 # ---------------------------------------------------------------------------
 # App
@@ -99,95 +107,7 @@ dashboard_router = APIRouter()
 
 @dashboard_router.get("/", response_class=HTMLResponse)
 async def dashboard():
-    uptime = _format_uptime()
-    total_files = len(upload_log)
-    total_bytes = sum(f["size"] for f in upload_log)
-    total_size = _human_size(total_bytes)
-    paired = len(device_codes) > 0
-
-    rows = ""
-    for f in upload_log[:50]:
-        ts = f["timestamp"][:19].replace("T", " ")
-        safe_name = html_mod.escape(f["name"])
-        safe_dir = html_mod.escape(f.get("directory", ""))
-        rows += (
-            f"<tr>"
-            f"<td>{safe_name}</td>"
-            f"<td>{_human_size(f['size'])}</td>"
-            f"<td>{safe_dir}</td>"
-            f"<td>{ts}</td>"
-            f"</tr>\n"
-        )
-
-    if not rows:
-        rows = '<tr><td colspan="4" style="text-align:center;color:#888">No uploads yet</td></tr>'
-
-    status_color = "#4ade80"
-    pair_color = "#4ade80" if paired else "#888"
-    pair_text = "Paired" if paired else "Waiting"
-
-    html = f"""<!DOCTYPE html>
-<html lang="en"><head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>framedrop</title>
-<style>
-  * {{ margin:0; padding:0; box-sizing:border-box; }}
-  body {{ font-family: -apple-system, system-ui, sans-serif; background:#111; color:#e5e5e5; padding:2rem; }}
-  h1 {{ font-size:1.5rem; font-weight:600; margin-bottom:1.5rem; }}
-  .status {{ display:flex; gap:2rem; margin-bottom:2rem; flex-wrap:wrap; }}
-  .card {{ background:#1a1a1a; border:1px solid #333; border-radius:8px; padding:1rem 1.5rem; min-width:160px; }}
-  .card .label {{ font-size:0.75rem; text-transform:uppercase; color:#888; margin-bottom:0.25rem; }}
-  .card .value {{ font-size:1.25rem; font-weight:600; }}
-  .dot {{ display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:6px; position:relative; top:-1px; }}
-  table {{ width:100%; border-collapse:collapse; margin-top:1rem; }}
-  th {{ text-align:left; font-size:0.75rem; text-transform:uppercase; color:#888; padding:0.5rem 1rem; border-bottom:1px solid #333; }}
-  td {{ padding:0.5rem 1rem; border-bottom:1px solid #222; font-size:0.9rem; }}
-  tr:hover {{ background:#1a1a1a; }}
-  a {{ color:#60a5fa; text-decoration:none; }}
-  a:hover {{ text-decoration:underline; }}
-  .section {{ margin-top:2rem; }}
-  .section h2 {{ font-size:1.1rem; font-weight:600; margin-bottom:0.75rem; }}
-  .muted {{ color:#888; font-size:0.85rem; }}
-</style>
-</head><body>
-<h1>framedrop</h1>
-<div class="status">
-  <div class="card">
-    <div class="label">Server</div>
-    <div class="value"><span class="dot" style="background:{status_color}"></span>Running</div>
-  </div>
-  <div class="card">
-    <div class="label">Camera</div>
-    <div class="value"><span class="dot" style="background:{pair_color}"></span>{pair_text}</div>
-  </div>
-  <div class="card">
-    <div class="label">Uploads</div>
-    <div class="value">{total_files}</div>
-  </div>
-  <div class="card">
-    <div class="label">Total Size</div>
-    <div class="value">{total_size}</div>
-  </div>
-  <div class="card">
-    <div class="label">Uptime</div>
-    <div class="value">{uptime}</div>
-  </div>
-</div>
-
-<div class="section">
-  <div style="display:flex; justify-content:space-between; align-items:baseline;">
-    <h2>Recent Uploads</h2>
-    <a href="/ca.crt">Download CA Certificate</a>
-  </div>
-  <table>
-    <tr><th>Filename</th><th>Size</th><th>Folder</th><th>Date</th></tr>
-    {rows}
-  </table>
-</div>
-
-<p class="muted" style="margin-top:2rem">framedrop &mdash; self-hosted Frame.io C2C emulator</p>
-</body></html>"""
-    return HTMLResponse(html)
+    return HTMLResponse(DASHBOARD_HTML)
 
 
 @dashboard_router.get("/ca.crt")
@@ -200,19 +120,39 @@ async def download_ca_cert():
 
 @dashboard_router.get("/api/status")
 async def api_status():
+    now = time.monotonic()
+    active, stalled = [], []
+    for asset in list(assets.values()):
+        if asset["complete"]:
+            continue
+        received = sum(asset["live"].values())
+        item = {"name": asset["name"], "size": asset["filesize"], "received": received}
+        idle = now - asset["last_activity"]
+        (stalled if idle > STALL_AFTER else active).append(item)
     return {
         "status": "running",
         "uptime": _format_uptime(),
         "total_uploads": len(upload_log),
         "total_size_bytes": sum(f["size"] for f in upload_log),
         "paired_devices": len(device_codes),
-        "pending_assets": sum(1 for a in assets.values() if not a.get("complete")),
+        "pending_assets": len(active) + len(stalled),
+        "speed_bytes_per_sec": _current_speed(now),
+        "active": active,
+        "stalled": stalled,
+        "batch": _batch_summary(),
+        "wrong_size": sum(1 for f in upload_log if f.get("ok") is False),
+        "camera": {**camera, "connected": camera["sockets"] > 0},
+        "disk": await asyncio.to_thread(_disk_usage),
     }
 
 
 @dashboard_router.get("/api/uploads")
-async def api_uploads():
-    return {"uploads": upload_log[:100]}
+async def api_uploads(limit: int = 100):
+    """Newest uploads first. limit=0 returns all of them."""
+    return {
+        "total": len(upload_log),
+        "uploads": upload_log[:limit] if limit > 0 else upload_log,
+    }
 
 
 # Include dashboard routes on both apps:
@@ -319,6 +259,8 @@ async def device_websocket(websocket: WebSocket):
         return
 
     await websocket.accept()
+    camera["sockets"] += 1
+    _saw_camera(websocket)
     try:
         while True:
             frame = await websocket.receive()
@@ -335,6 +277,7 @@ async def device_websocket(websocket: WebSocket):
             if not isinstance(message, dict):
                 await websocket.close(code=1003)
                 return
+            _saw_camera(websocket)
             topic = message.get("topic")
             event = message.get("event")
             if (topic, event) not in {
@@ -352,6 +295,8 @@ async def device_websocket(websocket: WebSocket):
             )
     except WebSocketDisconnect:
         pass
+    finally:
+        camera["sockets"] -= 1
 
 
 @app.get("/v2/me")
@@ -413,12 +358,18 @@ async def create_asset(request: Request):
         "filetype": filetype,
         "num_parts": num_parts,
         "parts_received": {},
+        "live": {},                # part -> bytes so far, for progress
+        "started": time.monotonic(),
+        "last_activity": time.monotonic(),
         "is_realtime": is_realtime,
         "complete": False,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
 
     fw = request.headers.get("x-client-version", "unknown")
+    _saw_camera(request)
+    camera["firmware"] = fw
+    _touch_batch()
     logger.info(f"Asset created  name={name}  size={filesize}  parts={num_parts}  firmware={fw}")
 
     return JSONResponse({
@@ -477,6 +428,9 @@ async def upload_part(asset_id: str, request: Request):
         async for chunk in request.stream():
             f.write(chunk)
             size += len(chunk)
+            asset["live"][part] = size
+            asset["last_activity"] = time.monotonic()
+            _count_bytes(len(chunk))
 
     asset["parts_received"][part] = size
     logger.info(
@@ -566,7 +520,16 @@ def _assemble_file(asset_id: str):
 
     asset["complete"] = True
     file_size = output_path.stat().st_size
+    seconds = max(asset["last_activity"] - asset["started"], 0.001)
+    expected = asset["filesize"]
+    ok = None if expected is None or asset["is_realtime"] else file_size == expected
     logger.info(f"Saved  {output_path.name}  {_human_size(file_size)}  -> {output_dir}")
+    if ok is False:
+        logger.warning(
+            f"Wrong size  {output_path.name}  got {file_size}, camera said {expected}"
+        )
+    if batch:
+        batch["files"] += 1
 
     upload_log.insert(0, {
         "name": output_path.name,
@@ -574,10 +537,9 @@ def _assemble_file(asset_id: str):
         "directory": today,
         "type": asset.get("filetype", ""),
         "timestamp": datetime.now(timezone.utc).isoformat(),
+        "speed": file_size / seconds,
+        "ok": ok,
     })
-    # Keep log bounded
-    while len(upload_log) > 500:
-        upload_log.pop()
 
     # Free memory from completed assets (keep only last 50 incomplete)
     _prune_state()
@@ -671,9 +633,61 @@ def _scan_existing_uploads():
             except OSError:
                 continue
     files.sort(key=lambda x: x["timestamp"], reverse=True)
-    upload_log.extend(files[:500])
+    upload_log.extend(files)
     if files:
         logger.info(f"Found {len(files)} existing files in uploads directory")
+
+
+def _saw_camera(conn):
+    camera["address"] = conn.client.host if conn.client else None
+    camera["last_seen"] = datetime.now(timezone.utc).isoformat()
+
+
+def _touch_batch():
+    """Start a new batch if the camera has been idle for a while."""
+    now = time.monotonic()
+    if not batch or now - batch["last"] > BATCH_GAP:
+        batch.update(files=0, bytes=0, first=now, last=now,
+                     started=datetime.now(timezone.utc).isoformat())
+    batch["last"] = now
+
+
+def _count_bytes(n: int):
+    now = time.monotonic()
+    rx_log.append((now, n))
+    while rx_log and now - rx_log[0][0] > SPEED_WINDOW:
+        rx_log.popleft()
+    _touch_batch()
+    batch["bytes"] += n
+
+
+def _current_speed(now: float) -> float:
+    recent = [(t, n) for t, n in rx_log if now - t <= SPEED_WINDOW]
+    if not recent:
+        return 0.0
+    return sum(n for _, n in recent) / max(now - recent[0][0], 1.0)
+
+
+def _batch_summary():
+    if not batch:
+        return None
+    seconds = batch["last"] - batch["first"]
+    return {
+        "started": batch["started"],
+        "files": batch["files"],
+        "bytes": batch["bytes"],
+        "seconds": seconds,
+        "speed_bytes_per_sec": batch["bytes"] / max(seconds, 1.0),
+        "files_per_minute": batch["files"] * 60 / max(seconds, 1.0),
+    }
+
+
+def _disk_usage():
+    try:
+        usage = shutil.disk_usage(UPLOAD_DIR)
+    except OSError:
+        return None
+    return {"free": usage.free, "total": usage.total}
 
 
 def _human_size(n: int) -> str:
@@ -700,3 +714,118 @@ def _format_uptime() -> str:
     days = hours // 24
     hours = hours % 24
     return f"{days}d {hours}h"
+
+
+# ===================================================================
+#  Dashboard page (all data comes from /api/status and /api/uploads)
+# ===================================================================
+
+DASHBOARD_HTML = """<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>framedrop</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { font-family:-apple-system,system-ui,sans-serif; background:#111; color:#e5e5e5; padding:2rem; max-width:1200px; margin:0 auto; font-variant-numeric:tabular-nums; }
+  header { display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:.5rem 1.5rem; margin-bottom:1.5rem; }
+  h1 { font-size:1.5rem; font-weight:600; }
+  h2 { font-size:1.1rem; font-weight:600; }
+  a, button { color:#60a5fa; text-decoration:none; background:none; border:0; font:inherit; cursor:pointer; }
+  a:hover, button:hover { text-decoration:underline; }
+  .muted { color:#999; font-size:.85rem; }
+  .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:1rem; }
+  .card { background:#1a1a1a; border:1px solid #333; border-radius:8px; padding:1rem 1.25rem; }
+  .label { font-size:.75rem; text-transform:uppercase; color:#999; margin-bottom:.25rem; }
+  .value { font-size:1.25rem; font-weight:600; }
+  .dot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:8px; vertical-align:middle; background:#888; }
+  .dot.on { background:#4ade80; }
+  #warn { display:none; margin-top:1rem; padding:.75rem 1.25rem; border:1px solid #b45309; border-radius:8px; background:#2a1a05; }
+  #now { margin-top:1rem; }
+  .xfer { margin-top:.6rem; }
+  .xfer div:first-child { display:flex; justify-content:space-between; font-size:.9rem; margin-bottom:.3rem; }
+  .bar { height:6px; background:#333; border-radius:3px; overflow:hidden; }
+  .bar i { display:block; height:100%; background:#60a5fa; }
+  section { margin-top:2rem; }
+  .row { display:flex; justify-content:space-between; align-items:baseline; }
+  .scroll { overflow-x:auto; }
+  table { width:100%; border-collapse:collapse; margin-top:.75rem; white-space:nowrap; }
+  th { text-align:left; font-size:.75rem; text-transform:uppercase; color:#999; padding:.5rem 1rem; border-bottom:1px solid #333; }
+  td { padding:.45rem 1rem; border-bottom:1px solid #222; font-size:.9rem; }
+  .n { text-align:right; }
+  .bad { color:#fbbf24; }
+</style>
+</head><body>
+<header><h1>framedrop</h1><span class="muted"><span id="up"></span> &middot; <a href="/ca.crt">CA certificate</a></span></header>
+<div class="cards">
+  <div class="card"><div class="label">Camera</div><div class="value"><span class="dot" id="dot"></span><span id="cam"></span></div><div class="muted" id="cam2"></div></div>
+  <div class="card"><div class="label">Speed now</div><div class="value" id="speed"></div><div class="muted" id="speed2"></div></div>
+  <div class="card"><div class="label" id="blabel">This batch</div><div class="value" id="batch"></div><div class="muted" id="batch2"></div></div>
+  <div class="card"><div class="label">All uploads</div><div class="value" id="total"></div><div class="muted" id="total2"></div></div>
+</div>
+<div id="warn"></div>
+<div class="card" id="now"><div class="label">Receiving</div><div id="xfers"></div></div>
+<section>
+  <div class="row"><h2>Uploads</h2><span class="muted"><span id="shown"></span> <button id="all"></button></span></div>
+  <div class="scroll"><table>
+    <thead><tr><th>File</th><th class="n">Size</th><th class="n">Speed</th><th>Folder</th><th>Received</th></tr></thead>
+    <tbody id="rows"></tbody>
+  </table></div>
+</section>
+<script>
+const $ = id => document.getElementById(id);
+const size = n => { const u = ["B","KB","MB","GB","TB"]; let i = 0; while (n >= 1000 && i < 4) { n /= 1000; i++; } return n.toFixed(i ? 1 : 0) + " " + u[i]; };
+const rate = n => size(n) + "/s";
+const dur = s => s < 60 ? Math.round(s) + "s" : s < 3600 ? Math.floor(s/60) + "m " + Math.round(s%60) + "s" : Math.floor(s/3600) + "h " + Math.floor(s%3600/60) + "m";
+const when = t => new Date(t).toLocaleString([], {month:"short", day:"numeric", hour:"numeric", minute:"2-digit", second:"2-digit"});
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
+let showAll = false, last = "";
+
+function status(s) {
+  const c = s.camera, b = s.batch;
+  $("dot").className = c.connected ? "dot on" : "dot";
+  $("cam").textContent = c.connected ? "Connected" : "Not connected";
+  $("cam2").textContent = [c.firmware && "firmware " + c.firmware, c.address, !c.connected && c.last_seen && "last seen " + when(c.last_seen)].filter(Boolean).join(", ");
+  $("speed").textContent = s.speed_bytes_per_sec ? rate(s.speed_bytes_per_sec) : "Idle";
+  $("speed2").textContent = b ? "batch average " + rate(b.speed_bytes_per_sec) : "";
+  $("blabel").textContent = s.active.length || !b ? "This batch" : "Last batch";
+  $("batch").textContent = b ? b.files + (b.files === 1 ? " file, " : " files, ") + size(b.bytes) : "None yet";
+  $("batch2").textContent = b ? "in " + dur(b.seconds) + ", " + b.files_per_minute.toFixed(1) + " files/min, from " + when(b.started) : "since framedrop started";
+  $("total").textContent = s.total_uploads.toLocaleString() + (s.total_uploads === 1 ? " file" : " files");
+  $("total2").textContent = size(s.total_size_bytes) + (s.disk ? ", " + size(s.disk.free) + " free" : "");
+  $("up").textContent = "up " + s.uptime;
+  const w = [];
+  if (s.stalled.length) w.push("Unfinished: " + s.stalled.map(x => x.name).join(", "));
+  if (s.wrong_size) w.push(s.wrong_size + " saved with a different size than the camera reported");
+  $("warn").textContent = w.join(". "); $("warn").style.display = w.length ? "block" : "none";
+  $("xfers").replaceChildren(...(s.active.length ? s.active.map(x => {
+    const pct = x.size ? Math.min(100, 100 * x.received / x.size) : 0;
+    const d = el("div", "xfer"), h = el("div"), bar = el("div", "bar"), i = el("i");
+    h.append(el("span", "", x.name), el("span", "muted", size(x.received) + (x.size ? " of " + size(x.size) + ", " + Math.round(pct) + "%" : "")));
+    i.style.width = pct + "%"; bar.append(i); d.append(h, bar); return d;
+  }) : [el("div", "muted", "Nothing right now")]));
+}
+
+function rows(r) {
+  $("shown").textContent = r.total ? "showing " + r.uploads.length.toLocaleString() + " of " + r.total.toLocaleString() : "";
+  $("all").textContent = r.total > 100 ? (showAll ? "Show newest 100" : "Show all") : "";
+  $("rows").replaceChildren(...r.uploads.map(f => {
+    const tr = el("tr");
+    tr.append(el("td", f.ok === false ? "bad" : "", f.name + (f.ok === false ? " (wrong size)" : "")), el("td", "n", size(f.size)),
+      el("td", "n", f.speed ? rate(f.speed) : ""), el("td", "", f.directory), el("td", "", when(f.timestamp)));
+    return tr;
+  }));
+}
+
+async function tick() {
+  try {
+    const s = await (await fetch("/api/status")).json();
+    status(s);
+    const key = s.total_uploads + "/" + showAll;
+    if (key !== last) { rows(await (await fetch("/api/uploads?limit=" + (showAll ? 0 : 100))).json()); last = key; }
+  } catch (e) { $("dot").className = "dot"; $("cam").textContent = "framedrop not responding"; }
+}
+async function loop() { await tick(); setTimeout(loop, 2000); }
+$("all").onclick = () => { showAll = !showAll; tick(); };
+loop();
+</script>
+</body></html>"""

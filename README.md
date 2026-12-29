@@ -12,6 +12,8 @@ newer Fujifilm firmware needs):
 - pairings saved to disk, so the camera stays paired across restarts
 - a systemd service, to run without Docker (see "Running Without Docker")
 - a compose file that builds this source instead of pulling the original image
+- a live dashboard: transfer speed, file progress, batch totals, camera status,
+  free space, every upload listed, and warnings for unfinished or wrong-size files
 
 ## How It Works
 
