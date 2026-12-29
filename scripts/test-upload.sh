@@ -13,7 +13,7 @@ set -euo pipefail
 NAS_IP="${1:?Usage: $0 <NAS_IP>}"
 BASE="https://${NAS_IP}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-CA="${SCRIPT_DIR}/../certs/ca.crt"
+CA="${CA:-${SCRIPT_DIR}/../certs/ca.crt}"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'

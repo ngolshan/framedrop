@@ -4,6 +4,15 @@ Self-hosted Frame.io Camera-to-Cloud replacement. Your photos and videos
 upload straight from camera to your home server — no Frame.io account,
 no cloud, no subscription.
 
+This fork adds, on top of
+[TheEdgeOfRage's fork](https://github.com/TheEdgeOfRage/framedrop) (endpoints
+newer Fujifilm firmware needs):
+
+- the missing `json` import that crashed the camera's websocket connection
+- pairings saved to disk, so the camera stays paired across restarts
+- a systemd service, to run without Docker (see "Running Without Docker")
+- a compose file that builds this source instead of pulling the original image
+
 ## How It Works
 
 ```
@@ -225,6 +234,25 @@ certificate is also available for download at `http://YOUR_NAS_IP:3000/ca.crt`.
 
 The dashboard is also available on port 443 (`https://YOUR_NAS_IP/`) if you
 prefer, but you'll need to accept the self-signed certificate warning.
+
+## Running Without Docker
+
+On Debian 13, for example in its own LXC container. Every library comes from
+Debian's packages. Port 443 must be free. As root:
+
+```bash
+apt install git curl openssl python3-fastapi python3-uvicorn python3-python-multipart python3-websockets
+git clone https://github.com/ngolshan/framedrop.git /opt/framedrop
+useradd --system --home-dir /var/lib/framedrop --shell /usr/sbin/nologin framedrop
+echo 'NAS_IP=192.168.0.100' > /etc/framedrop.env   # this machine's IP
+cp /opt/framedrop/systemd/framedrop.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now framedrop
+```
+
+The certificate for the camera is `/var/lib/framedrop/certs/ca.crt`, also at
+`http://<IP>:3000/ca.crt`. Logs: `journalctl -u framedrop`. To update:
+`git -C /opt/framedrop pull && systemctl restart framedrop`.
 
 ## Unraid Deployment
 

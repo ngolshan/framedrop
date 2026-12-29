@@ -6,6 +6,7 @@ photos and videos directly to your home server without a Frame.io account.
 """
 
 import os
+import json
 import uuid
 import shutil
 import random
@@ -35,6 +36,7 @@ UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR", "/uploads"))
 CERT_DIR = Path(os.getenv("CERT_DIR", "/certs"))
 LOG_LEVEL = os.getenv("LOG_LEVEL", "info").upper()
 DASHBOARD_PORT = int(os.getenv("DASHBOARD_PORT", "3000"))
+STATE_FILE = Path(os.getenv("STATE_FILE", str(CERT_DIR / "state.json")))
 
 logging.basicConfig(
     level=LOG_LEVEL,
@@ -63,6 +65,7 @@ async def lifespan(app: FastAPI):
     global server_start
     server_start = datetime.now(timezone.utc)
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    _load_state()
     _cleanup_stale_parts()
     _scan_existing_uploads()
 
@@ -281,6 +284,8 @@ async def auth_token(request: Request):
         logger.warning(f"Unknown grant_type: {grant_type}")
 
     tokens[access_token] = {"created_at": datetime.now(timezone.utc).isoformat()}
+    _prune_auth()
+    _save_state()
 
     return JSONResponse({
         "access_token": access_token,
@@ -585,7 +590,11 @@ def _prune_state():
     for k in completed:
         del assets[k]
 
-    # Cap auth dicts — keep only the most recent 100 entries
+    _prune_auth()
+
+
+def _prune_auth():
+    """Cap auth dicts — keep only the most recent 100 entries."""
     if len(device_codes) > 100:
         oldest = sorted(device_codes, key=lambda k: device_codes[k]["created_at"])
         for k in oldest[:-100]:
@@ -594,6 +603,32 @@ def _prune_state():
         oldest = sorted(tokens, key=lambda k: tokens[k]["created_at"])
         for k in oldest[:-100]:
             del tokens[k]
+
+
+def _save_state():
+    """Persist pairings so the camera stays paired across restarts."""
+    tmp = STATE_FILE.with_suffix(".tmp")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump({"device_codes": device_codes, "tokens": tokens}, f)
+        os.replace(tmp, STATE_FILE)
+    except OSError as e:
+        logger.warning(f"Could not save pairings to {STATE_FILE}: {e}")
+
+
+def _load_state():
+    """Restore pairings saved by an earlier run."""
+    try:
+        state = json.loads(STATE_FILE.read_text())
+        device_codes.update(state["device_codes"])
+        tokens.update(state["tokens"])
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        logger.warning(f"Could not load pairings from {STATE_FILE}: {e}")
+        return
+    logger.info(f"Restored {len(tokens)} saved pairing token(s)")
 
 
 def _cleanup_stale_parts():

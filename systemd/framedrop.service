@@ -1,0 +1,23 @@
+[Unit]
+Description=framedrop (Frame.io Camera-to-Cloud emulator)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=framedrop
+WorkingDirectory=/opt/framedrop
+Environment=CERT_DIR=/var/lib/framedrop/certs
+Environment=UPLOAD_DIR=/var/lib/framedrop/uploads
+Environment=PYTHONDONTWRITEBYTECODE=1
+# Must set NAS_IP to this machine's address
+EnvironmentFile=/etc/framedrop.env
+ExecStart=/opt/framedrop/scripts/entrypoint.sh
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+StateDirectory=framedrop framedrop/certs framedrop/uploads
+StateDirectoryMode=0750
+UMask=0027
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

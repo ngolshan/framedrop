@@ -1,7 +1,6 @@
 services:
   framedrop:
-    image: ghcr.io/camerongarrett/framedrop:latest
-    # build: .  # uncomment to build from source instead
+    build: .
     container_name: framedrop
     ports:
       - "443:443"
